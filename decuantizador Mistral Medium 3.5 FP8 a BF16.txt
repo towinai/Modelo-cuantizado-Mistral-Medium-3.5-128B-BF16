@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""
+Desquantiza FP8 -> BF16 usando 4 GPUs (round-robin por shard) con retorno a CPU para guardar.
+"""
+import os
+import json
+import glob
+import shutil
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+from tqdm import tqdm
+
+
+def get_available_devices(max_gpus=4):
+    if not torch.cuda.is_available():
+        return [torch.device("cpu")]
+    count = min(torch.cuda.device_count(), max_gpus)
+    return [torch.device(f"cuda:{i}") for i in range(count)]
+
+
+def dequant_shard_on_gpu(src_path, shard, index, device):
+    out = {}
+    shard_file = os.path.join(src_path, shard)
+
+    with safe_open(shard_file, framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if k.endswith(("weight_scale", "input_scale", "weight_scale_inv")):
+                continue
+
+            t = f.get_tensor(k)
+            if t.dtype == torch.float8_e4m3fn:
+                sk = k.replace(".weight", ".weight_scale")
+                if sk in index:
+                    with safe_open(os.path.join(src_path, index[sk]), framework="pt", device="cpu") as fs:
+                        s = fs.get_tensor(sk)
+
+                    if device.type == "cuda":
+                        tg = t.to(device, non_blocking=True).float()
+                        sg = s.to(device, non_blocking=True).float()
+                        out[k] = (tg * sg).to(torch.bfloat16).cpu()
+                        del tg, sg
+                    else:
+                        out[k] = (t.float() * s.float()).to(torch.bfloat16)
+                else:
+                    out[k] = t.to(torch.bfloat16)
+            else:
+                out[k] = t
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return out
+
+
+def dequant_all(src_path, dst_path, index):
+    os.makedirs(dst_path, exist_ok=True)
+    shards = sorted(set(index.values()))
+    devices = get_available_devices(max_gpus=4)
+    print(f"🖥️ Dispositivos usados: {[str(d) for d in devices]}")
+
+    for idx, shard in enumerate(tqdm(shards, desc="Procesando shards")):
+        dev = devices[idx % len(devices)]
+        out = dequant_shard_on_gpu(src_path, shard, index, dev)
+        save_file(out, os.path.join(dst_path, shard), metadata={"format": "pt"})
+        del out
+
+
+def main():
+    SRC = "/mnt/repositorio_ai/SAFETENSORS/Mistral-Medium-3.5-128B-FP8"
+    DST = "/mnt/repositorio_ai/QUANTUM/maestros/Mistral-Medium-3.5-128B-BF16"
+
+    index_path = os.path.join(SRC, "model.safetensors.index.json")
+    if not os.path.exists(index_path):
+        raise FileNotFoundError(f"Índice no encontrado en {index_path}")
+
+    with open(index_path, "r", encoding="utf-8") as f_idx:
+        index = json.load(f_idx)["weight_map"]
+
+    dequant_all(SRC, DST, index)
+
+    shutil.copy(index_path, DST)
+    cfg_path = os.path.join(SRC, "config.json")
+    with open(cfg_path, "r", encoding="utf-8") as f_cfg:
+        cfg = json.load(f_cfg)
+    cfg.pop("quantization_config", None)
+    cfg["dtype"] = "bfloat16"
+    with open(os.path.join(DST, "config.json"), "w", encoding="utf-8") as f_out:
+        json.dump(cfg, f_out, indent=2)
+
+    patterns = ("*.json", "*.model", "*.jinja", "*.txt", "*.yaml")
+    extras = []
+    for pat in patterns:
+        extras.extend(glob.glob(os.path.join(SRC, pat)))
+
+    for extra in sorted(set(extras)):
+        if os.path.basename(extra) not in ("config.json", "model.safetensors.index.json"):
+            shutil.copy(extra, DST)
+
+    print(f"✅ Desquantización completada en: {DST}")
+
+
+if __name__ == "__main__":
+    main()
